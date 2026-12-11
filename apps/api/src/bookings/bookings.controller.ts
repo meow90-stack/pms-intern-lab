@@ -1,8 +1,14 @@
 import { Body, Controller, Get, Inject, Param, Post, Query } from "@nestjs/common"
-import { availabilityQuery, createBookingInput, listBookingsQuery } from "@pms/contracts"
+import {
+  availabilityQuery,
+  createBookingInput,
+  listBookingsQuery,
+  MAX_BOOKING_HORIZON_DAYS,
+} from "@pms/contracts"
 import { DomainError } from "../common/domain-error"
 import { AvailabilityService } from "./availability.service"
 import { BookingService } from "./booking.service"
+import { addDays, todayIn } from "@pms/domain"
 
 @Controller("api")
 export class BookingsController {
@@ -11,15 +17,42 @@ export class BookingsController {
     @Inject(AvailabilityService) private readonly availability: AvailabilityService,
   ) {}
 
-  /**
-   * Seeded defect D2 (TASKS.md, hidden test #9):
-   * the body is parsed for *shape* only. checkOut <= checkIn, past dates,
-   * zero-night stays and the booking horizon are all accepted here and only
-   * fail later inside Postgres — as a 500.
+    /**
+   * Validate booking dates before creating a booking.
+   * Invalid dates are rejected with HTTP 422.
    */
-  @Post("bookings")
+    @Post("bookings")
   async create(@Body() body: unknown) {
     const input = createBookingInput.parse(body)
+
+    const today = todayIn(process.env.PROPERTY_TZ ?? "Asia/Kolkata")
+    const lastAllowedDate = addDays(today, MAX_BOOKING_HORIZON_DAYS)
+
+    const errors: { path: string; message: string }[] = []
+
+    if (input.checkIn < today) {
+      errors.push({
+        path: "checkIn",
+        message: "Check-in date cannot be in the past",
+      })
+    }
+
+    if (input.checkIn > lastAllowedDate) {
+      errors.push({
+        path: "checkIn",
+        message: `Check-in cannot be more than ${MAX_BOOKING_HORIZON_DAYS} days ahead`,
+      })
+    }
+
+    if (errors.length > 0) {
+      throw new DomainError(
+        "validation_error",
+        "Request failed validation",
+        422,
+        errors,
+      )
+    }
+
     return this.bookings.createBooking(input)
   }
 

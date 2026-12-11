@@ -4,6 +4,16 @@ import { z } from "zod"
 export const isoDate = z
   .string()
   .regex(/^\d{4}-\d{2}-\d{2}$/, "expected YYYY-MM-DD")
+  .refine((value) => {
+    const [year, month, day] = value.split("-").map(Number)
+    const date = new Date(Date.UTC(year, month - 1, day))
+
+    return (
+      date.getUTCFullYear() === year &&
+      date.getUTCMonth() === month - 1 &&
+      date.getUTCDate() === day
+    )
+  }, "invalid calendar date")
 
 export const bookingStatuses = [
   "hold",
@@ -44,6 +54,26 @@ export const createBookingInput = z.object({
   children: z.number().int().min(0).max(10).default(0),
   notes: z.string().trim().max(2000).optional(),
   guest: guestInput,
+}).superRefine((input, ctx) => {
+  const from = Date.parse(`${input.checkIn}T00:00:00Z`)
+  const to = Date.parse(`${input.checkOut}T00:00:00Z`)
+  const nights = (to - from) / 86_400_000
+
+  if (to <= from) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["checkOut"],
+      message: "Check-out must be after check-in",
+    })
+  }
+
+  if (nights > MAX_STAY_NIGHTS) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["checkOut"],
+      message: `Stay cannot exceed ${MAX_STAY_NIGHTS} nights`,
+    })
+  }
 })
 export type CreateBookingInput = z.infer<typeof createBookingInput>
 
