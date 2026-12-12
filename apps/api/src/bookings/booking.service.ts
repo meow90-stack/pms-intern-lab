@@ -31,27 +31,29 @@ export class BookingService {
    * and a constraint violation surfaces as HTTP 500 instead of 409.
    * ---------------------------------------------------------------------
    */
-  async createBooking(input: CreateBookingInput) {
+    async createBooking(input: CreateBookingInput) {
     const property = await this.property()
-
     const channelCode = input.source === "walkin" ? "walkin" : "direct"
     const channel = await this.channel(channelCode)
-    if (!channel) throw new DomainError("channel_unknown", "Channel not configured", 500)
 
-    // NOTE (defect #14): a guest row is inserted on every request, so the same
-    // person arriving twice becomes two guests.
-    const [guest] = await this.db
-      .insert(guests)
-      .values({
-        name: input.guest.name,
-        email: input.guest.email ?? null,
-        phone: input.guest.phone ?? null,
-      })
-      .returning()
+    if (!channel) {
+      throw new DomainError("channel_unknown", "Channel not configured", 500)
+    }
 
-    const room = await this.findFreeRoom(property.id, input.roomTypeId, input.checkIn, input.checkOut)
+    // Check availability before creating the guest.
+    const room = await this.findFreeRoom(
+      property.id,
+      input.roomTypeId,
+      input.checkIn,
+      input.checkOut,
+    )
+
     if (!room) {
-      throw new DomainError("sold_out", "No room of that category is free for those dates", 409)
+      throw new DomainError(
+        "sold_out",
+        "No room of that category is free for those dates",
+        409,
+      )
     }
 
     const type = await this.db.query.roomTypes.findFirst({
@@ -59,38 +61,85 @@ export class BookingService {
     })
 
     const holdExpiresAt = input.hold
-      ? new Date(Date.now() + Number(process.env.HOLD_TTL_MINUTES ?? 30) * 60_000)
+      ? new Date(
+          Date.now() +
+            Number(process.env.HOLD_TTL_MINUTES ?? 30) * 60_000,
+        )
       : null
 
-    const [booking] = await this.db
-      .insert(bookings)
-      .values({
-        propertyId: property.id,
-        roomId: room.id,
-        roomTypeId: input.roomTypeId,
-        guestId: guest!.id,
-        channelId: channel.id,
-        checkIn: input.checkIn,
-        checkOut: input.checkOut,
-        status: input.hold ? "hold" : "confirmed",
-        adults: input.adults,
-        children: input.children,
-        rateCents: (type?.baseRateCents ?? 0) * nightsBetween(input.checkIn, input.checkOut),
-        currency: property.currency,
-        holdExpiresAt,
-        notes: input.notes ?? null,
+    try {
+      const bookingId = await this.db.transaction(async (tx) => {
+        const [guest] = await tx
+          .insert(guests)
+          .values({
+            name: input.guest.name,
+            email: input.guest.email ?? null,
+            phone: input.guest.phone ?? null,
+          })
+          .returning()
+
+        const [booking] = await tx
+          .insert(bookings)
+          .values({
+            propertyId: property.id,
+            roomId: room.id,
+            roomTypeId: input.roomTypeId,
+            guestId: guest!.id,
+            channelId: channel.id,
+            checkIn: input.checkIn,
+            checkOut: input.checkOut,
+            status: input.hold ? "hold" : "confirmed",
+            adults: input.adults,
+            children: input.children,
+            rateCents:
+              (type?.baseRateCents ?? 0) *
+              nightsBetween(input.checkIn, input.checkOut),
+            currency: property.currency,
+            holdExpiresAt,
+            notes: input.notes ?? null,
+          })
+          .returning()
+
+        await tx.insert(bookingEvents).values({
+          bookingId: booking!.id,
+          propertyId: property.id,
+          type: "created",
+          actor: input.source === "walkin" ? "front-desk" : "channel",
+          payload: { status: booking!.status, roomId: room.id },
+        })
+
+        return booking!.id
       })
-      .returning()
 
-    await this.db.insert(bookingEvents).values({
-      bookingId: booking!.id,
-      propertyId: property.id,
-      type: "created",
-      actor: input.source === "walkin" ? "front-desk" : "channel",
-      payload: { status: booking!.status, roomId: room.id },
-    })
+      return this.getById(bookingId)
+    } catch (error) {
+      const wrappedError = error as {
+        code?: string
+        constraint?: string
+        constraint_name?: string
+        cause?: {
+          code?: string
+          constraint?: string
+          constraint_name?: string
+  }
+}
 
-    return this.getById(booking!.id)
+      const pgError = wrappedError.cause ?? wrappedError
+
+      if (
+        pgError.code === "23P01" &&
+        (pgError.constraint === "bookings_no_overlap" ||
+          pgError.constraint_name === "bookings_no_overlap")
+      ) {
+        throw new DomainError(
+          "booking_conflict",
+          "This room has already been booked for those dates",
+          409,
+        )
+      }
+
+      throw error
+    }
   }
 
   async list(filters: { from?: string; to?: string; status?: string }) {

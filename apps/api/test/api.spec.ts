@@ -73,6 +73,76 @@ describe.skipIf(!dbUp)("api smoke", () => {
     expect(days[0]).toMatchObject({ date: "2026-01-01" })
     expect(typeof days[0].available).toBe("number")
   })
+    it("handles two simultaneous bookings without double booking", async () => {
+    const { client } = createDatabase(url, { max: 1 })
+
+    const originalRooms = await client`
+      SELECT id, status FROM rooms WHERE room_type_id = 3
+    `
+
+    const room301 = originalRooms.find(
+      (room: { id: number; status: string }) =>
+        room.status === "in_service",
+    )
+
+    if (!room301) {
+      throw new Error("No available Suite room found for concurrency test")
+    }
+
+    try {
+      await client`
+        UPDATE rooms
+        SET status = 'out_of_order'
+        WHERE room_type_id = 3 AND id != ${room301.id}
+      `
+
+      const checkIn = addDays(todayIn("Asia/Kolkata"), 40)
+      const checkOut = addDays(checkIn, 2)
+
+      const booking = (name: string, email: string) => ({
+        roomTypeId: 3,
+        checkIn,
+        checkOut,
+        source: "reservation",
+        guest: { name, email },
+      })
+
+      const [first, second] = await Promise.all([
+        app.inject({
+          method: "POST",
+          url: "/api/bookings",
+          payload: booking("Concurrent Guest 1", "concurrent1@example.com"),
+        }),
+        app.inject({
+          method: "POST",
+          url: "/api/bookings",
+          payload: booking("Concurrent Guest 2", "concurrent2@example.com"),
+        }),
+      ])
+      console.log("FIRST RESPONSE:", first.statusCode, first.body)
+      console.log("SECOND RESPONSE:", second.statusCode, second.body)
+
+      expect([first.statusCode, second.statusCode].sort()).toEqual([201, 409])
+
+      const bookingCount = await client`
+        SELECT count(*)::int AS count FROM bookings
+        WHERE room_id = ${room301.id}
+          AND check_in = ${checkIn}
+          AND check_out = ${checkOut}
+      `
+
+      expect(bookingCount[0].count).toBe(1)
+    } finally {
+      for (const room of originalRooms) {
+        await client`
+          UPDATE rooms SET status = ${room.status}
+          WHERE id = ${room.id}
+        `
+      }
+
+      await client.end()
+    }
+  })
 
   describe("booking date validation", () => {
     const today = todayIn(process.env.PROPERTY_TZ ?? "Asia/Kolkata")
