@@ -3,6 +3,8 @@ import {
   availabilityQuery,
   createBookingInput,
   listBookingsQuery,
+  bookingAction,
+  transitionInput,
   MAX_BOOKING_HORIZON_DAYS,
 } from "@pms/contracts"
 import { DomainError } from "../common/domain-error"
@@ -58,15 +60,47 @@ export class BookingsController {
 
   /** Seeded gap (#11–#13): front-desk actions are not implemented. */
   @Post("bookings/:id/:action")
-  async action(@Param("id") _id: string, @Param("action") action: string) {
-    throw new DomainError("not_implemented", `Booking action '${action}' is not implemented yet`, 501)
-  }
+async action(
+  @Param("id") id: string,
+  @Param("action") action: string,
+  @Body() body: unknown,
+) {
+  const parsedAction = bookingAction.parse(action)
+  const input = transitionInput.parse(body ?? {})
+
+  return this.bookings.transition(id, parsedAction, input.reason)
+}
 
   /** Seeded gap (#15): maintenance blocks cannot be created through the API. */
   @Post("room-blocks")
-  async createBlock(@Body() _body: unknown) {
-    throw new DomainError("not_implemented", "Room blocks are not implemented yet", 501)
+async createBlock(@Body() body: unknown) {
+  if (!body || typeof body !== "object") {
+    throw new DomainError("validation_error", "Invalid room block details", 422)
   }
+
+  const input = body as {
+    roomId?: number
+    startsOn?: string
+    endsOn?: string
+    reason?: string
+  }
+
+  if (
+    typeof input.roomId !== "number" ||
+    typeof input.startsOn !== "string" ||
+    typeof input.endsOn !== "string" ||
+    typeof input.reason !== "string"
+  ) {
+    throw new DomainError("validation_error", "Invalid room block details", 422)
+  }
+
+  return this.bookings.createRoomBlock({
+    roomId: input.roomId,
+    startsOn: input.startsOn,
+    endsOn: input.endsOn,
+    reason: input.reason,
+  })
+}
 
   @Get("bookings")
   async list(@Query() query: unknown) {
