@@ -1,6 +1,10 @@
 import { Inject, Injectable, Logger } from "@nestjs/common"
 import { and, desc, eq, inArray, sql } from "drizzle-orm"
-import type { CreateBookingInput, BookingStatus } from "@pms/contracts"
+import type {
+  CreateBookingInput,
+  BookingStatus,
+  BookingAction,
+} from "@pms/contracts"
 import type { Database } from "@pms/db"
 import {
   bookingEvents,
@@ -13,7 +17,11 @@ import {
   rooms,
 } from "@pms/db"
 import { addDays, nightsBetween, overlaps } from "@pms/domain"
-import { occupyingStatuses } from "@pms/domain"
+import {
+  occupyingStatuses,
+  allowedTransitions,
+  canTransition,
+} from "@pms/domain"
 import { DomainError } from "../common/domain-error"
 import { DRIZZLE } from "../db.module"
 
@@ -31,27 +39,29 @@ export class BookingService {
    * and a constraint violation surfaces as HTTP 500 instead of 409.
    * ---------------------------------------------------------------------
    */
-  async createBooking(input: CreateBookingInput) {
+    async createBooking(input: CreateBookingInput) {
     const property = await this.property()
-
     const channelCode = input.source === "walkin" ? "walkin" : "direct"
     const channel = await this.channel(channelCode)
-    if (!channel) throw new DomainError("channel_unknown", "Channel not configured", 500)
 
-    // NOTE (defect #14): a guest row is inserted on every request, so the same
-    // person arriving twice becomes two guests.
-    const [guest] = await this.db
-      .insert(guests)
-      .values({
-        name: input.guest.name,
-        email: input.guest.email ?? null,
-        phone: input.guest.phone ?? null,
-      })
-      .returning()
+    if (!channel) {
+      throw new DomainError("channel_unknown", "Channel not configured", 500)
+    }
 
-    const room = await this.findFreeRoom(property.id, input.roomTypeId, input.checkIn, input.checkOut)
+    // Check availability before creating the guest.
+    const room = await this.findFreeRoom(
+      property.id,
+      input.roomTypeId,
+      input.checkIn,
+      input.checkOut,
+    )
+
     if (!room) {
-      throw new DomainError("sold_out", "No room of that category is free for those dates", 409)
+      throw new DomainError(
+        "room_unavailable",
+        "No room of that category is free for those dates",
+        409,
+      )
     }
 
     const type = await this.db.query.roomTypes.findFirst({
@@ -59,38 +69,85 @@ export class BookingService {
     })
 
     const holdExpiresAt = input.hold
-      ? new Date(Date.now() + Number(process.env.HOLD_TTL_MINUTES ?? 30) * 60_000)
+      ? new Date(
+          Date.now() +
+            Number(process.env.HOLD_TTL_MINUTES ?? 30) * 60_000,
+        )
       : null
 
-    const [booking] = await this.db
-      .insert(bookings)
-      .values({
-        propertyId: property.id,
-        roomId: room.id,
-        roomTypeId: input.roomTypeId,
-        guestId: guest!.id,
-        channelId: channel.id,
-        checkIn: input.checkIn,
-        checkOut: input.checkOut,
-        status: input.hold ? "hold" : "confirmed",
-        adults: input.adults,
-        children: input.children,
-        rateCents: (type?.baseRateCents ?? 0) * nightsBetween(input.checkIn, input.checkOut),
-        currency: property.currency,
-        holdExpiresAt,
-        notes: input.notes ?? null,
+    try {
+      const bookingId = await this.db.transaction(async (tx) => {
+        const [guest] = await tx
+          .insert(guests)
+          .values({
+            name: input.guest.name,
+            email: input.guest.email ?? null,
+            phone: input.guest.phone ?? null,
+          })
+          .returning()
+
+        const [booking] = await tx
+          .insert(bookings)
+          .values({
+            propertyId: property.id,
+            roomId: room.id,
+            roomTypeId: input.roomTypeId,
+            guestId: guest!.id,
+            channelId: channel.id,
+            checkIn: input.checkIn,
+            checkOut: input.checkOut,
+            status: input.hold ? "hold" : "confirmed",
+            adults: input.adults,
+            children: input.children,
+            rateCents:
+              (type?.baseRateCents ?? 0) *
+              nightsBetween(input.checkIn, input.checkOut),
+            currency: property.currency,
+            holdExpiresAt,
+            notes: input.notes ?? null,
+          })
+          .returning()
+
+        await tx.insert(bookingEvents).values({
+          bookingId: booking!.id,
+          propertyId: property.id,
+          type: "created",
+          actor: input.source === "walkin" ? "front-desk" : "channel",
+          payload: { status: booking!.status, roomId: room.id },
+        })
+
+        return booking!.id
       })
-      .returning()
 
-    await this.db.insert(bookingEvents).values({
-      bookingId: booking!.id,
-      propertyId: property.id,
-      type: "created",
-      actor: input.source === "walkin" ? "front-desk" : "channel",
-      payload: { status: booking!.status, roomId: room.id },
-    })
+      return this.getById(bookingId)
+    } catch (error) {
+      const wrappedError = error as {
+        code?: string
+        constraint?: string
+        constraint_name?: string
+        cause?: {
+          code?: string
+          constraint?: string
+          constraint_name?: string
+  }
+}
 
-    return this.getById(booking!.id)
+      const pgError = wrappedError.cause ?? wrappedError
+
+      if (
+        pgError.code === "23P01" &&
+        (pgError.constraint === "bookings_no_overlap" ||
+          pgError.constraint_name === "bookings_no_overlap")
+      ) {
+        throw new DomainError(
+          "room_unavailable",
+          "This room has already been booked for those dates",
+          409,
+        )
+      }
+
+      throw error
+    }
   }
 
   async list(filters: { from?: string; to?: string; status?: string }) {
@@ -204,10 +261,198 @@ export class BookingService {
 
   /** Exposed for the future state-machine work; unused by the base UI for now. */
   async eventsFor(bookingId: string) {
-    return this.db
-      .select()
-      .from(bookingEvents)
-      .where(eq(bookingEvents.bookingId, bookingId))
-      .orderBy(bookingEvents.createdAt)
-  }
+  return this.db
+    .select()
+    .from(bookingEvents)
+    .where(eq(bookingEvents.bookingId, bookingId))
+    .orderBy(bookingEvents.createdAt)
 }
+    
+  
+  async transition(
+    id: string,
+    action: BookingAction,
+    reason?: string,
+  ) {
+    const targetStatus: Record<BookingAction, BookingStatus> = {
+      confirm: "confirmed",
+      cancel: "cancelled",
+      "check-in": "checked_in",
+      "check-out": "checked_out",
+      "no-show": "no_show",
+    }
+
+    const result = await this.db.transaction(async (tx) => {
+      const [booking] = await tx
+        .select()
+        .from(bookings)
+        .where(eq(bookings.id, id))
+        .for("update")
+
+      if (!booking) {
+        throw new DomainError("not_found", "Booking not found", 404)
+      }
+
+      // An expired hold must be released before returning the conflict.
+      if (
+        action === "confirm" &&
+        booking.status === "hold" &&
+        booking.holdExpiresAt &&
+        booking.holdExpiresAt <= new Date()
+      ) {
+        await tx
+          .update(bookings)
+          .set({
+            status: "cancelled",
+            version: sql`${bookings.version} + 1`,
+            updatedAt: new Date(),
+          })
+          .where(eq(bookings.id, id))
+
+        await tx.insert(bookingEvents).values({
+          bookingId: id,
+          propertyId: booking.propertyId,
+          type: "cancelled",
+          actor: "front-desk",
+          payload: { reason: "hold_expired" },
+        })
+
+        return { expired: true as const }
+      }
+
+      const nextStatus = targetStatus[action]
+      const currentStatus = booking.status as BookingStatus
+
+      if (!canTransition(currentStatus, nextStatus)) {
+        throw new DomainError(
+          "invalid_transition",
+          `Cannot transition booking from '${currentStatus}' to '${nextStatus}'`,
+          409,
+          {
+            currentStatus,
+            requestedStatus: nextStatus,
+            allowedTransitions: allowedTransitions[currentStatus],
+          },
+        )
+      }
+
+      await tx
+        .update(bookings)
+        .set({
+          status: nextStatus,
+          version: sql`${bookings.version} + 1`,
+          updatedAt: new Date(),
+          ...(action === "confirm" ? { holdExpiresAt: null } : {}),
+        })
+        .where(eq(bookings.id, id))
+
+      await tx.insert(bookingEvents).values({
+        bookingId: id,
+        propertyId: booking.propertyId,
+        type: nextStatus === "confirmed" ? "confirmed" : nextStatus,
+        actor: "front-desk",
+        payload: { from: currentStatus, to: nextStatus, reason: reason ?? null },
+      })
+
+      return { expired: false as const }
+    })
+
+    if (result.expired) {
+      throw new DomainError(
+        "hold_expired",
+        "This booking hold has expired",
+        409,
+      )
+    }
+
+    return this.getById(id)
+  }
+  async createRoomBlock(input: {
+  roomId: number
+  startsOn: string
+  endsOn: string
+  reason: string
+}) {
+  if (
+    !Number.isInteger(input.roomId) ||
+    input.roomId <= 0 ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(input.startsOn) ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(input.endsOn) ||
+    input.startsOn >= input.endsOn ||
+    !input.reason.trim()
+  ) {
+    throw new DomainError(
+      "validation_error",
+      "Invalid room block details",
+      422,
+    )
+  }
+
+  return this.db.transaction(async (tx) => {
+    const [room] = await tx
+      .select()
+      .from(rooms)
+      .where(eq(rooms.id, input.roomId))
+      .for("update")
+
+    if (!room) {
+      throw new DomainError("room_not_found", "Room not found", 404)
+    }
+
+    const [bookingConflict] = await tx
+      .select()
+      .from(bookings)
+      .where(
+        and(
+          eq(bookings.roomId, input.roomId),
+          inArray(bookings.status, occupyingStatuses),
+          sql`daterange(${bookings.checkIn}, ${bookings.checkOut}, '[)')
+            && daterange(${input.startsOn}::date, ${input.endsOn}::date, '[)')`,
+        ),
+      )
+      .limit(1)
+
+    if (bookingConflict) {
+      throw new DomainError(
+        "room_unavailable",
+        "Room has an existing booking during these dates",
+        409,
+      )
+    }
+
+    const [blockConflict] = await tx
+      .select()
+      .from(roomBlocks)
+      .where(
+        and(
+          eq(roomBlocks.roomId, input.roomId),
+          sql`daterange(${roomBlocks.startsOn}, ${roomBlocks.endsOn}, '[)')
+            && daterange(${input.startsOn}::date, ${input.endsOn}::date, '[)')`,
+        ),
+      )
+      .limit(1)
+
+    if (blockConflict) {
+      throw new DomainError(
+        "room_block_conflict",
+        "Room is already blocked during these dates",
+        409,
+      )
+    }
+
+    const [created] = await tx
+      .insert(roomBlocks)
+      .values({
+        roomId: input.roomId,
+        startsOn: input.startsOn,
+        endsOn: input.endsOn,
+        reason: input.reason.trim(),
+        createdBy: "front-desk",
+      })
+      .returning()
+
+    return created
+  })
+}
+}
+

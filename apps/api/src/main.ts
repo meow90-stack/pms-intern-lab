@@ -8,9 +8,10 @@ import { DomainExceptionFilter } from "./common/domain-exception.filter"
 
 async function bootstrap() {
   const app = await NestFactory.create<NestFastifyApplication>(
-    AppModule,
-    new FastifyAdapter({ logger: { level: process.env.LOG_LEVEL ?? "info" } }),
-  )
+  AppModule,
+  new FastifyAdapter({ logger: { level: process.env.LOG_LEVEL ?? "info" } }),
+  { rawBody: true },
+)
 
   app.enableCors({
     origin: (process.env.WEB_ORIGINS ?? "http://localhost:5174")
