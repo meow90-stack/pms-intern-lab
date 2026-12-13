@@ -73,7 +73,8 @@ describe.skipIf(!dbUp)("api smoke", () => {
     expect(days[0]).toMatchObject({ date: "2026-01-01" })
     expect(typeof days[0].available).toBe("number")
   })
-    it("handles two simultaneous bookings without double booking", async () => {
+   
+  it("handles two simultaneous bookings without double booking", async () => {
     const { client } = createDatabase(url, { max: 1 })
 
     const originalRooms = await client`
@@ -86,8 +87,13 @@ describe.skipIf(!dbUp)("api smoke", () => {
     )
 
     if (!room301) {
+      await client.end()
       throw new Error("No available Suite room found for concurrency test")
     }
+
+    const testRunId = Date.now()
+    const firstEmail = `concurrent1-${testRunId}@example.com`
+    const secondEmail = `concurrent2-${testRunId}@example.com`
 
     try {
       await client`
@@ -111,18 +117,22 @@ describe.skipIf(!dbUp)("api smoke", () => {
         app.inject({
           method: "POST",
           url: "/api/bookings",
-          payload: booking("Concurrent Guest 1", "concurrent1@example.com"),
+          payload: booking("Concurrent Guest 1", firstEmail),
         }),
         app.inject({
           method: "POST",
           url: "/api/bookings",
-          payload: booking("Concurrent Guest 2", "concurrent2@example.com"),
+          payload: booking("Concurrent Guest 2", secondEmail),
         }),
       ])
-      console.log("FIRST RESPONSE:", first.statusCode, first.body)
-      console.log("SECOND RESPONSE:", second.statusCode, second.body)
+      
 
       expect([first.statusCode, second.statusCode].sort()).toEqual([201, 409])
+
+      const conflictResponse =
+        first.statusCode === 409 ? first : second
+
+      expect(JSON.parse(conflictResponse.body).error).toBe("room_unavailable")
 
       const bookingCount = await client`
         SELECT count(*)::int AS count FROM bookings
@@ -133,16 +143,42 @@ describe.skipIf(!dbUp)("api smoke", () => {
 
       expect(bookingCount[0].count).toBe(1)
     } finally {
-      for (const room of originalRooms) {
+      try {
         await client`
-          UPDATE rooms SET status = ${room.status}
-          WHERE id = ${room.id}
+          DELETE FROM booking_events
+          WHERE booking_id IN (
+            SELECT b.id
+            FROM bookings b
+            JOIN guests g ON g.id = b.guest_id
+            WHERE g.email IN (${firstEmail}, ${secondEmail})
+          )
         `
-      }
 
-      await client.end()
+        await client`
+          DELETE FROM bookings
+          WHERE guest_id IN (
+            SELECT id FROM guests
+            WHERE email IN (${firstEmail}, ${secondEmail})
+          )
+        `
+
+        await client`
+          DELETE FROM guests
+          WHERE email IN (${firstEmail}, ${secondEmail})
+        `
+      } finally {
+        for (const room of originalRooms) {
+          await client`
+            UPDATE rooms SET status = ${room.status}
+            WHERE id = ${room.id}
+          `
+        }
+
+        await client.end()
+      }
     }
   })
+
 
   describe("booking date validation", () => {
     const today = todayIn(process.env.PROPERTY_TZ ?? "Asia/Kolkata")

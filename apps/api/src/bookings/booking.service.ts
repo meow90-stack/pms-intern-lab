@@ -50,7 +50,7 @@ export class BookingService {
 
     if (!room) {
       throw new DomainError(
-        "sold_out",
+        "room_unavailable",
         "No room of that category is free for those dates",
         409,
       )
@@ -132,7 +132,7 @@ export class BookingService {
           pgError.constraint_name === "bookings_no_overlap")
       ) {
         throw new DomainError(
-          "booking_conflict",
+          "room_unavailable",
           "This room has already been booked for those dates",
           409,
         )
